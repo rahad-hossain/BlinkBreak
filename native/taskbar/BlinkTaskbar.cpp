@@ -314,40 +314,98 @@ static bool IsTrayItem(const wux::DependencyObject& item)
     return false;
 }
 
-static bool IsInside(wux::DependencyObject element, const wux::DependencyObject& ancestor)
+/*
+ * Visible icon items of the repeater (the tray excluded) and their horizontal
+ * extent in repeater coordinates, before any icon scaling. Layout offsets are
+ * used so that render transforms, including our own scaling, do not count.
+ */
+static bool IconItems(const wux::FrameworkElement& host, std::vector<wux::FrameworkElement>& items, double& left, double& right, double& height)
 {
-    while ((element = wux::Media::VisualTreeHelper::GetParent(element)))
-        if (element == ancestor) return true;
-    return false;
-}
-
-// Horizontal extent of an element's visible children, in `relativeTo` coordinates.
-// The icon repeater stretches across the whole bar, so its items are measured instead.
-// Children are measured in the host's own coordinates, then mapped through the
-// host's centre-origin scale; the host centre is the one point the scale keeps fixed.
-static bool ChildrenExtent(const wux::FrameworkElement& host, const wux::UIElement& relativeTo, double scale, double& left, double& right, double& height)
-{
-    double l = 1e9, r = -1e9, h = 0;
+    left = 1e9; right = -1e9; height = 0;
     const int count = wux::Media::VisualTreeHelper::GetChildrenCount(host);
     for (int i = 0; i < count; ++i)
     {
         const auto child = wux::Media::VisualTreeHelper::GetChild(host, i).try_as<wux::FrameworkElement>();
         if (!child || child.Visibility() != wux::Visibility::Visible || child.ActualWidth() <= 0) continue;
         if (IsTrayItem(child)) continue;
-        const auto at = child.TransformToVisual(host).TransformPoint({ 0, 0 });
+        const auto at = child.ActualOffset();
         // Recycled icon containers are parked outside the host; ignore them.
-        if (at.X < 0 || at.X + child.ActualWidth() > host.ActualWidth()) continue;
-        l = (std::min)(l, static_cast<double>(at.X));
-        r = (std::max)(r, at.X + child.ActualWidth());
-        h = (std::max)(h, child.ActualHeight());
+        if (at.x < 0 || at.x + child.ActualWidth() > host.ActualWidth()) continue;
+        items.push_back(child);
+        left = (std::min)(left, static_cast<double>(at.x));
+        right = (std::max)(right, at.x + child.ActualWidth());
+        height = (std::max)(height, child.ActualHeight());
     }
-    if (r <= l) return false;
-    height = h * scale;
+    return right > left;
+}
 
-    const float mid = static_cast<float>(host.ActualWidth() / 2);
+/*
+ * Icon size. Each icon item is scaled on its own around the centre of the icon
+ * group. Scaling the whole repeater is not possible on newer builds: the tray
+ * lives inside it and is drawn unscaled while its click targets follow the
+ * scale, which leaves them out of place. Explorer's own transform on an item
+ * is kept, with ours applied after it.
+ */
+struct ItemScale
+{
+    winrt::weak_ref<wux::FrameworkElement> item;
+    wux::Media::TransformGroup group{ nullptr };
+    wux::Media::ScaleTransform scale{ nullptr };
+};
+static std::vector<ItemScale> g_itemScales; // XAML thread only
+
+static void ScaleIcons(const wux::FrameworkElement& host, double scale)
+{
+    std::vector<wux::FrameworkElement> items;
+    double left, right, height;
+    if (!IconItems(host, items, left, right, height)) return;
+    const double cx = (left + right) / 2, cy = host.ActualHeight() / 2;
+
+    std::erase_if(g_itemScales, [](const ItemScale& e) { return !e.item.get(); });
+    for (const auto& item : items)
+    {
+        auto entry = std::find_if(g_itemScales.begin(), g_itemScales.end(), [&](const ItemScale& e) { return e.item.get() == item; });
+        if (entry == g_itemScales.end())
+        {
+            if (std::abs(scale - 1) < 0.001) continue; // nothing to do for an untouched item
+            entry = g_itemScales.insert(g_itemScales.end(), { winrt::make_weak(item) });
+        }
+        if (!entry->group || item.RenderTransform() != entry->group)
+        {
+            const auto original = item.RenderTransform();
+            entry->group = wux::Media::TransformGroup();
+            if (original) entry->group.Children().Append(original);
+            entry->scale = wux::Media::ScaleTransform();
+            entry->group.Children().Append(entry->scale);
+            item.RenderTransform(entry->group);
+        }
+        // The scale centre is in item coordinates, relative to its RenderTransformOrigin.
+        const auto offset = item.ActualOffset();
+        const auto origin = item.RenderTransformOrigin();
+        const double centerX = cx - offset.x - origin.X * item.ActualWidth();
+        const double centerY = cy - offset.y - origin.Y * item.ActualHeight();
+        const auto t = entry->scale;
+        if (std::abs(t.ScaleX() - scale) > 0.001 || std::abs(t.CenterX() - centerX) > 0.25 || std::abs(t.CenterY() - centerY) > 0.25)
+        {
+            t.ScaleX(scale);
+            t.ScaleY(scale);
+            t.CenterX(centerX);
+            t.CenterY(centerY);
+        }
+    }
+}
+
+// Extent of the scaled icon group in `relativeTo` coordinates.
+static bool ChildrenExtent(const wux::FrameworkElement& host, const wux::UIElement& relativeTo, double scale, double& left, double& right, double& height)
+{
+    std::vector<wux::FrameworkElement> items;
+    double l, r, h;
+    if (!IconItems(host, items, l, r, h)) return false;
+    height = h * scale;
+    const float mid = static_cast<float>((l + r) / 2);
     const double centre = host.TransformToVisual(relativeTo).TransformPoint({ mid, 0 }).X;
-    left = centre + (l - mid) * scale;
-    right = centre + (r - mid) * scale;
+    left = centre - (r - l) / 2 * scale;
+    right = centre + (r - l) / 2 * scale;
     return true;
 }
 
@@ -392,26 +450,21 @@ static void ApplyLayout(TrackedRect& t, const Style& s)
     const auto tray = FindByName(root, L"SystemTrayFrameGrid");
     auto pill = t.trayPill.get();
 
-    // Icon size: scale the centre icons around the middle of the bar
-    if (icons)
+    if (icons && !t.hooked)
     {
-        const double scale = (std::clamp)(s.iconScale, 80ul, 150ul) / 100.0;
-        auto transform = icons.RenderTransform().try_as<wux::Media::ScaleTransform>();
-        if (!transform || std::abs(transform.ScaleX() - scale) > 0.001)
-        {
-            if (!transform)
-            {
-                transform = wux::Media::ScaleTransform();
-                icons.RenderTransformOrigin({ 0.5, 0.5 });
-                icons.RenderTransform(transform);
-            }
-            transform.ScaleX(scale);
-            transform.ScaleY(scale);
-            // A render transform does not trigger a layout pass, so re-measure
-            // once the new scale has been applied.
-            if (g_xamlQueue) g_xamlQueue.TryEnqueue([] { RelayoutAll(); });
-        }
+        // Re-run the layout whenever icons, the tray or the bar itself change size
+        auto handler = [](auto&&, auto&&) { RelayoutAll(); };
+        icons.SizeChanged(handler);
+        // Icons are added and removed inside a full-width repeater, which does not
+        // resize, so also re-measure after its layout passes.
+        icons.LayoutUpdated([](auto&&, auto&&) { RelayoutAll(); });
+        parent.SizeChanged(handler);
+        if (tray) tray.SizeChanged(handler);
+        t.hooked = true;
     }
+
+    const double scale = (std::clamp)(s.iconScale, 80ul, 150ul) / 100.0;
+    if (icons) ScaleIcons(icons, scale);
 
     if (s.layout == 0 || !icons)
     {
@@ -429,21 +482,7 @@ static void ApplyLayout(TrackedRect& t, const Style& s)
         return;
     }
 
-    if (!t.hooked)
-    {
-        // Re-run the layout whenever icons, the tray or the bar itself change size
-        auto handler = [](auto&&, auto&&) { RelayoutAll(); };
-        icons.SizeChanged(handler);
-        // Icons are added and removed inside a full-width repeater, which does not
-        // resize, so also re-measure after its layout passes.
-        icons.LayoutUpdated([](auto&&, auto&&) { RelayoutAll(); });
-        parent.SizeChanged(handler);
-        if (tray) tray.SizeChanged(handler);
-        t.hooked = true;
-    }
-
     double left, right, iconHeight;
-    const double scale = (std::clamp)(s.iconScale, 80ul, 150ul) / 100.0;
     if (!ChildrenExtent(icons, parent, scale, left, right, iconHeight)) return;
 
     // Panel height follows the (scaled) icons, centred vertically in the bar.
@@ -480,21 +519,7 @@ static void ApplyLayout(TrackedRect& t, const Style& s)
             wux::Controls::Grid::SetColumnSpan(pill, wux::Controls::Grid::GetColumnSpan(fill));
             t.trayPill = winrt::make_weak(pill);
         }
-        /*
-         * On newer builds the tray lives inside the scaled icon repeater but is drawn
-         * unscaled, so map its position while leaving the repeater's scale out: take it
-         * in repeater coordinates, then shift by the repeater's unscaled origin (its
-         * centre is the one point the scale keeps fixed).
-         */
-        double trayLeft;
-        if (IsInside(tray, icons))
-        {
-            const float mid = static_cast<float>(icons.ActualWidth() / 2);
-            const double origin = icons.TransformToVisual(parent).TransformPoint({ mid, 0 }).X - mid;
-            trayLeft = origin + tray.TransformToVisual(icons).TransformPoint({ 0, 0 }).X;
-        }
-        else
-            trayLeft = tray.TransformToVisual(parent).TransformPoint({ 0, 0 }).X;
+        const double trayLeft = tray.TransformToVisual(parent).TransformPoint({ 0, 0 }).X;
         const double trayWidth = tray.ActualWidth() + 2 * PAD, trayX = trayLeft - PAD;
         if (std::abs(pill.Width() - trayWidth) > 0.5 || std::abs(pill.Margin().Left - trayX) > 0.5 || std::abs(pill.Margin().Top - INSET) > 0.5)
         {
