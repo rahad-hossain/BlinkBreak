@@ -64,16 +64,17 @@ static void Log(const wchar_t* fmt, ...)
     wchar_t path[MAX_PATH];
     if (!GetTempPathW(MAX_PATH, path)) return;
     wcscat_s(path, L"BlinkTaskbar.log");
+    // Truncate instead of failing: the _s formatters abort the process on overflow.
     wchar_t msg[512];
     va_list args;
     va_start(args, fmt);
-    vswprintf_s(msg, fmt, args);
+    _vsnwprintf_s(msg, _TRUNCATE, fmt, args);
     va_end(args);
     wchar_t line[640];
-    swprintf_s(line, L"[pid %lu] %s\r\n", GetCurrentProcessId(), msg);
+    _snwprintf_s(line, _TRUNCATE, L"[pid %lu] %s\r\n", GetCurrentProcessId(), msg);
     HANDLE f = CreateFileW(path, FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_ALWAYS, 0, nullptr);
     if (f == INVALID_HANDLE_VALUE) return;
-    char utf8[1024];
+    char utf8[2048];
     const int n = WideCharToMultiByte(CP_UTF8, 0, line, -1, utf8, sizeof(utf8), nullptr, nullptr);
     DWORD written;
     if (n > 1) WriteFile(f, utf8, n - 1, &written, nullptr);
@@ -296,6 +297,30 @@ static wux::DependencyObject TreeRoot(wux::DependencyObject element)
     return element;
 }
 
+/*
+ * Since Windows 11 build 26300 the system tray is an item of the icon repeater
+ * (a TaskbarExtensionElement wrapping SystemTray.SystemTrayFrame). Its first
+ * descendants identify it.
+ */
+static bool IsTrayItem(const wux::DependencyObject& item)
+{
+    auto node = item;
+    for (int depth = 0; depth < 4 && node; ++depth)
+    {
+        if (std::wstring_view(winrt::get_class_name(node)).starts_with(L"SystemTray.")) return true;
+        if (wux::Media::VisualTreeHelper::GetChildrenCount(node) == 0) break;
+        node = wux::Media::VisualTreeHelper::GetChild(node, 0);
+    }
+    return false;
+}
+
+static bool IsInside(wux::DependencyObject element, const wux::DependencyObject& ancestor)
+{
+    while ((element = wux::Media::VisualTreeHelper::GetParent(element)))
+        if (element == ancestor) return true;
+    return false;
+}
+
 // Horizontal extent of an element's visible children, in `relativeTo` coordinates.
 // The icon repeater stretches across the whole bar, so its items are measured instead.
 // Children are measured in the host's own coordinates, then mapped through the
@@ -308,6 +333,7 @@ static bool ChildrenExtent(const wux::FrameworkElement& host, const wux::UIEleme
     {
         const auto child = wux::Media::VisualTreeHelper::GetChild(host, i).try_as<wux::FrameworkElement>();
         if (!child || child.Visibility() != wux::Visibility::Visible || child.ActualWidth() <= 0) continue;
+        if (IsTrayItem(child)) continue;
         const auto at = child.TransformToVisual(host).TransformPoint({ 0, 0 });
         // Recycled icon containers are parked outside the host; ignore them.
         if (at.X < 0 || at.X + child.ActualWidth() > host.ActualWidth()) continue;
@@ -454,8 +480,22 @@ static void ApplyLayout(TrackedRect& t, const Style& s)
             wux::Controls::Grid::SetColumnSpan(pill, wux::Controls::Grid::GetColumnSpan(fill));
             t.trayPill = winrt::make_weak(pill);
         }
-        const auto trayAt = tray.TransformToVisual(parent).TransformPoint({ 0, 0 });
-        const double trayWidth = tray.ActualWidth() + 2 * PAD, trayX = trayAt.X - PAD;
+        /*
+         * On newer builds the tray lives inside the scaled icon repeater but is drawn
+         * unscaled, so map its position while leaving the repeater's scale out: take it
+         * in repeater coordinates, then shift by the repeater's unscaled origin (its
+         * centre is the one point the scale keeps fixed).
+         */
+        double trayLeft;
+        if (IsInside(tray, icons))
+        {
+            const float mid = static_cast<float>(icons.ActualWidth() / 2);
+            const double origin = icons.TransformToVisual(parent).TransformPoint({ mid, 0 }).X - mid;
+            trayLeft = origin + tray.TransformToVisual(icons).TransformPoint({ 0, 0 }).X;
+        }
+        else
+            trayLeft = tray.TransformToVisual(parent).TransformPoint({ 0, 0 }).X;
+        const double trayWidth = tray.ActualWidth() + 2 * PAD, trayX = trayLeft - PAD;
         if (std::abs(pill.Width() - trayWidth) > 0.5 || std::abs(pill.Margin().Left - trayX) > 0.5 || std::abs(pill.Margin().Top - INSET) > 0.5)
         {
             pill.HorizontalAlignment(wux::HorizontalAlignment::Left);
